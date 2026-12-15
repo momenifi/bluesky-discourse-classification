@@ -1219,3 +1219,160 @@ not necessarily the immediate parent. This experiment does not establish
 that context is generally unhelpful. Text-only selected-epoch DistilBERT
 remains the best observed configuration; label revision and repeated
 inspection of these folds mean results should still be reported as exploratory.
+
+## Handbook-Guided LLM Comparison
+
+**Primary paper benchmark: v2.** Retain the original majority/adjudication
+labels, including all 29 Contextualization items. The later v3 review and
+experiments above remain archived exploratory work, not the primary results.
+Saved LLM predictions have new v2-reference-label copies in
+`outputs/llm_classification_v2/`; predictions and raw answers are unchanged.
+Alignment metadata records the original files/hashes and changed reference
+labels. New scoring reports are in `outputs/llm_classification_v2/evaluation/`.
+No API rerun or model retraining is needed for this rescoring. The classifier
+now defaults to v2 inputs/outputs, and the evaluator defaults to these v2
+copies. Use existing v2 supervised results for comparison; v3-trained
+supervised models cannot simply be rescored as v2 training experiments.
+
+Historically, the GPT-5.4 and GPT-OSS-120B runs classified all 499 v3 items using
+the handbook and available source context, without fine-tuning. Observed
+macro F1 is 0.648172 and 0.595503, respectively. The earlier statement about
+the best configuration concerns the preceding supervised experiments.
+These single-run comparisons are descriptive; GPT-assisted adjudication,
+post-hoc gold review, and missing historical generation settings limit claims.
+See [LLM_CLASSIFICATION.md](docs/LLM_CLASSIFICATION.md) for methods, provenance
+limitations, category scores, and commands. To reproduce scoring without
+calling an API:
+
+```sh
+python -m bluesky_discourse.evaluate_llm
+```
+
+Primary metrics, confusion matrices, and input hashes are saved under
+`outputs/llm_classification_v2/evaluation/`. The original v3 scoring remains
+in `outputs/v3/llm_classification/evaluation/`. No original prediction files
+are modified. See the documentation above for rebuilding aligned copies
+from the original runs and verifying their provenance.
+
+## Repeated DistilBERT Training On v2
+
+The primary benchmark retains v2 labels, including 29 Contextualization
+items. To assess fine-tuning variability, predefine training seeds
+`42 43 44 45 46` and evaluate text-only and source-context configurations.
+Keep the saved outer folds in `outputs/training_data.csv` unchanged. The
+inner split also remains fixed (seed 42). `--seed` changes model initialization
+and training randomness, NOT the outer folds or inner validation membership.
+Each seed/fold independently selects epochs by training-only validation,
+then restarts the pinned pretrained checkpoint and refits the full outer
+training partition with that same training seed. No v3 selected epoch counts
+are reused. This is 50 outer-fold experiments for two input configurations;
+each selected-epoch experiment includes selection plus full-training refit.
+
+Run on GESIS, not the Windows laptop. First synchronize the updated code
+through Git using the usual commit/push/pull workflow; never discard local
+or server changes. Activate `bluesky-discourse` in
+`~/bluesky-discourse-classification`. Use only a GPU allocated to you; check
+availability and allocation with the server administrator. Select it through
+`CUDA_VISIBLE_DEVICES` before running Python. Do not copy a GPU number from
+an old experiment. The script requires exactly one visible GPU.
+
+First verify tests and one fold:
+
+```bash
+conda activate bluesky-discourse
+cd ~/bluesky-discourse-classification
+python -m unittest discover -s tests -v
+
+# Set CUDA_VISIBLE_DEVICES to your allocated GPU before this command.
+python -m bluesky_discourse.train_transformer \
+  --csv outputs/training_data.csv \
+  --preparation-report outputs/preparation_report.json \
+  --select-epochs --seed 42 --fold 0 --text-column text_only \
+  --runs-dir outputs/v2_repeated_distilbert/seed42
+```
+
+The new fold will be in
+`outputs/v2_repeated_distilbert/seed42/distilbert_selected_fold0_text_only/`.
+The existing original v2/v3 experiments are untouched. Do not regenerate the
+folds or use v3 training files. Confirm the printed seed, input counts, and
+selection/refit output before the full batch.
+
+After the verification run succeeds, run this sequential batch inside tmux,
+with the same environment and allocated GPU. A completed fold from the
+verification run is reused; existing unfinished directories are not deleted
+or silently overwritten. Any such directory needs inspection before retrying.
+Keep the code, inputs, and environment unchanged throughout all repetitions.
+
+```bash
+set -euo pipefail
+for seed in 42 43 44 45 46; do
+  for text in text_only text_with_context; do
+    runs="outputs/v2_repeated_distilbert/seed${seed}"
+    for fold in 0 1 2 3 4; do
+      folder="$runs/distilbert_selected_fold${fold}_${text}"
+      if [[ ! -f "$folder/report.json" ]]; then
+        python -m bluesky_discourse.train_transformer \
+          --csv outputs/training_data.csv \
+          --preparation-report outputs/preparation_report.json \
+          --select-epochs --seed "$seed" --fold "$fold" \
+          --text-column "$text" --runs-dir "$runs"
+      fi
+    done
+    summary="$runs/distilbert_selected_${text}_summary"
+    if [[ ! -f "$summary/report.json" ]]; then
+      python -m bluesky_discourse.train_transformer \
+        --summarize --select-epochs --seed "$seed" \
+        --csv outputs/training_data.csv \
+        --preparation-report outputs/preparation_report.json \
+        --runs-dir "$runs" --text-column "$text"
+    fi
+  done
+done
+
+for text in text_only text_with_context; do
+  python -m bluesky_discourse.train_transformer \
+    --summarize-seeds --select-epochs --seeds 42 43 44 45 46 \
+    --csv outputs/training_data.csv \
+    --preparation-report outputs/preparation_report.json \
+    --runs-dir outputs/v2_repeated_distilbert --text-column "$text"
+done
+```
+
+No GPU is needed for either summarization command. Existing summaries are
+not overwritten: for a repeated aggregation choose a new `--outdir`.
+Seed aggregation revalidates the five raw folds for every seed, not merely
+the previously computed summary. It checks matching data/folds, model
+revision, source hashes/software/settings, expected training seeds, and
+training-only selection provenance. The seed-42 default supports the original
+single-seed report format, but the exact saved preparation report is still
+required to reaggregate historical runs. The current local v2 CSV and fold
+assignment hashes match the old v2 experiment, but its original preparation
+report hash differs from the current file. Do not edit old run hashes or
+relax validation to combine them. The new repetitions use the current frozen
+input/report pair, separately from all historical runs.
+
+Local verification: 61 tests ran, 60 passed and the optional real Trainer
+callback test was skipped because local `accelerate` was absent. The offline
+tiny DistilBERT forward/backward test passed. All five actual v2 inner splits
+were validated (319/80, 319/80, 319/80, 318/81, 320/80 fit/validation items);
+every selected inner fold was 0. No full GPU training was performed locally.
+Run the full tests again in the GESIS environment, then the one-fold check.
+
+Each seed has 499 out-of-fold predictions. Compute pooled accuracy, macro
+F1, and weighted F1 separately for each seed; then take their arithmetic mean
+and **sample SD (ddof=1)** over five seeds. Do not pool all 2,495 predictions
+as independent items or substitute fold SD for seed SD. The final folders
+`distilbert_selected_text_only_seed_summary` and
+`distilbert_selected_text_with_context_seed_summary` under
+`outputs/v2_repeated_distilbert/` contain `seed_scores.csv` and `report.json`.
+The JSON also records selected epochs per seed/fold and category-level mean
+scores and SDs. These repetitions measure training randomness on fixed data
+and splits, not uncertainty across new datasets/populations. Do not select
+the best seed for the headline result. The original fixed-three-epoch v2
+results remain a separate single-seed baseline unless explicitly repeated.
+
+
+
+
+
+

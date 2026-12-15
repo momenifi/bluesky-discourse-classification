@@ -12,7 +12,7 @@ import time
 from collections import Counter
 from importlib.metadata import version
 from pathlib import Path
-from statistics import mean, pstdev
+from statistics import mean, pstdev, stdev
 
 from sklearn.metrics import classification_report, confusion_matrix
 
@@ -90,7 +90,8 @@ def new_model():
     )
 
 
-def training_arguments(outdir: Path, epochs: int, *, validation: bool = False, use_cpu: bool = False):
+def training_arguments(outdir: Path, epochs: int, *, validation: bool = False, use_cpu: bool = False,
+                       seed: int = 42):
     from transformers import TrainingArguments
 
     return TrainingArguments(
@@ -98,7 +99,7 @@ def training_arguments(outdir: Path, epochs: int, *, validation: bool = False, u
         per_device_train_batch_size=8, per_device_eval_batch_size=8,
         gradient_accumulation_steps=1, weight_decay=0.01,
         lr_scheduler_type="linear", warmup_ratio=0.1, optim="adamw_torch",
-        seed=42, data_seed=42, full_determinism=True,
+        seed=seed, data_seed=seed, full_determinism=True,
         use_cpu=use_cpu, dataloader_pin_memory=not use_cpu,
         fp16=False, bf16=False, tf32=False,
         dataloader_num_workers=0, eval_strategy="epoch" if validation else "no", save_strategy="no",
@@ -107,7 +108,8 @@ def training_arguments(outdir: Path, epochs: int, *, validation: bool = False, u
     )
 
 
-def select_epoch_count(outer_train: list[dict], tokenizer, text_column: str, outdir: Path) -> dict:
+def select_epoch_count(outer_train: list[dict], tokenizer, text_column: str, outdir: Path,
+                       *, seed: int = 42) -> dict:
     import torch
     from transformers import DataCollatorWithPadding, Trainer, TrainerCallback, set_seed
 
@@ -129,9 +131,9 @@ def select_epoch_count(outer_train: list[dict], tokenizer, text_column: str, out
         return scores(actual, predicted)
 
     print(f"Inner split: {len(fit)} fit / {len(validation)} validation items; outer test excluded", flush=True)
-    set_seed(42)
+    set_seed(seed)
     model = new_model()
-    args = training_arguments(outdir, SELECTION_PROTOCOL["max_epochs"], validation=True)
+    args = training_arguments(outdir, SELECTION_PROTOCOL["max_epochs"], validation=True, seed=seed)
     weights = class_weights(fit)
     trainer = Trainer(
         model=model, args=args, train_dataset=EncodedPosts(tokenizer, fit, text_column),
@@ -159,6 +161,18 @@ def select_epoch_count(outer_train: list[dict], tokenizer, text_column: str, out
     gc.collect()
     torch.cuda.empty_cache()
     return result
+
+
+def check_training_seed(report: dict, expected: int) -> None:
+    """Legacy reports without seed fields used 42; new reports record both stages."""
+    arguments = report["training_arguments"]
+    seed = arguments.get("seed", 42)
+    if seed != expected or arguments.get("data_seed", seed) != expected or report.get("training_seed", seed) != expected:
+        raise ValueError("Training seed differs from the requested repetition")
+    if report.get("epoch_selection"):
+        inner = report["epoch_selection"].get("training_arguments", {})
+        if inner.get("seed", 42) != expected or inner.get("data_seed", inner.get("seed", 42)) != expected:
+            raise ValueError("Epoch selection and full-training refit must use the same training seed")
 
 
 def check_selection_report(report: dict, outer_train: list[dict]) -> None:
@@ -242,7 +256,8 @@ def make_weighted_loss(weights: list[float]):
 
 
 def summarize_runs(csv_path: Path, preparation_path: Path, runs_dir: Path,
-                   text_column: str, *, selected_epochs: bool = False) -> tuple[list[dict], dict]:
+                   text_column: str, *, selected_epochs: bool = False,
+                   training_seed: int = 42) -> tuple[list[dict], dict]:
     """Check and combine completed folds without loading a model or using CUDA."""
     rows, provenance = load_prepared_data(csv_path, preparation_path)
     predictions = []
@@ -269,6 +284,7 @@ def summarize_runs(csv_path: Path, preparation_path: Path, runs_dir: Path,
         protocol = fold_report.get("protocol", "fixed_3_epochs")
         if protocol != ("training_only_epoch_selection" if selected_epochs else "fixed_3_epochs"):
             raise ValueError("Do not mix fixed-epoch and validation-selected experiments")
+        check_training_seed(fold_report, training_seed)
         excluded_arguments = {"output_dir", "logging_dir", "run_name"}
         if selected_epochs:
             excluded_arguments.add("num_train_epochs")
@@ -324,7 +340,7 @@ def summarize_runs(csv_path: Path, preparation_path: Path, runs_dir: Path,
     predicted = [row["predicted_label"] for row in predictions]
     report = {
         **provenance, "model_id": MODEL_ID, "model_revision": MODEL_REVISION,
-        "text_column": text_column, "rows": len(predictions), "folds": 5,
+        "text_column": text_column, "rows": len(predictions), "folds": 5, "training_seed": training_seed,
         "protocol": "training_only_epoch_selection" if selected_epochs else "fixed_3_epochs",
         "common_run_settings": common_settings, "fold_results": fold_results,
         "overall_out_of_fold": scores(actual, predicted),
@@ -348,7 +364,7 @@ def summarize_runs(csv_path: Path, preparation_path: Path, runs_dir: Path,
 
 def summarize(args) -> None:
     predictions, report = summarize_runs(args.csv, args.preparation_report, args.runs_dir, args.text_column,
-                                         selected_epochs=args.select_epochs)
+                                         selected_epochs=args.select_epochs, training_seed=args.seed)
     family = "distilbert_selected" if args.select_epochs else "distilbert"
     outdir = args.outdir or args.runs_dir / f"{family}_{args.text_column}_summary"
     if outdir.exists() and (not outdir.is_dir() or any(outdir.iterdir())):
@@ -375,6 +391,75 @@ def summarize(args) -> None:
     print(f"Report: {report_path}")
 
 
+def summarize_seed_runs(csv_path: Path, preparation_path: Path, runs_dir: Path,
+                        text_column: str, seeds: list[int], *, selected_epochs: bool = False) -> dict:
+    """Average pooled out-of-fold scores across seeds, not across folds/items."""
+    if len(seeds) < 2 or len(set(seeds)) != len(seeds) or any(not 0 <= seed <= 2**32 - 1 for seed in seeds):
+        raise ValueError("Provide at least two unique nonnegative training seeds")
+    results, common_settings = [], None
+    provenance = None
+    for seed in seeds:
+        _, report = summarize_runs(csv_path, preparation_path, runs_dir / f"seed{seed}",
+                                   text_column, selected_epochs=selected_epochs, training_seed=seed)
+        settings = json.loads(json.dumps(report["common_run_settings"]))
+        for field in ("training_arguments", "selection_training_arguments"):
+            if field in settings:
+                settings[field].pop("seed", None)
+                settings[field].pop("data_seed", None)
+        if common_settings is not None and settings != common_settings:
+            raise ValueError("Settings, software versions, or source hashes differ across training seeds")
+        common_settings = settings
+        provenance = {key: report[key] for key in (
+            "training_csv_sha256", "preparation_report_sha256", "fold_assignment_sha256")}
+        results.append({"seed": seed, "scores": report["overall_out_of_fold"],
+                        "selected_epochs_by_fold": {str(r["fold"]): r["selected_epochs"] for r in report["fold_results"]},
+                        "fold_results": report["fold_results"],
+                        "classification_report": report["classification_report"],
+                        "training_seconds": report["total_training_seconds"]})
+    return {
+        **provenance, "model_id": MODEL_ID, "model_revision": MODEL_REVISION,
+        "text_column": text_column, "training_seeds": seeds, "repetitions": len(seeds),
+        "protocol": "training_only_epoch_selection" if selected_epochs else "fixed_3_epochs",
+        "common_run_settings_excluding_training_seed": common_settings,
+        "seed_results": results,
+        "mean_and_std_across_seeds": {
+            metric: {"mean": mean(r["scores"][metric] for r in results),
+                     "std_sample": stdev(r["scores"][metric] for r in results)}
+            for metric in ("accuracy", "macro_f1", "weighted_f1")},
+        "per_category_mean_and_std_across_seeds": {
+            label: {metric: {"mean": mean(r["classification_report"][label][metric] for r in results),
+                              "std_sample": stdev(r["classification_report"][label][metric] for r in results)}
+                    for metric in ("precision", "recall", "f1-score")}
+            for label in LABEL_ORDER},
+        "aggregation": "One pooled out-of-fold score per seed; arithmetic mean and sample SD (ddof=1) across seeds",
+        "checks": {"fixed_outer_folds": True, "same_data_settings_and_versions": True,
+                   "distinct_training_seeds": True},
+        "caution": "Seed variability on fixed folds does not measure uncertainty across new datasets or populations.",
+        "aggregation_script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+    }
+
+
+def summarize_seeds(args) -> None:
+    report = summarize_seed_runs(args.csv, args.preparation_report, args.runs_dir,
+                                 args.text_column, args.seeds, selected_epochs=args.select_epochs)
+    family = "distilbert_selected" if args.select_epochs else "distilbert"
+    outdir = args.outdir or args.runs_dir / f"{family}_{args.text_column}_seed_summary"
+    if outdir.exists() and (not outdir.is_dir() or any(outdir.iterdir())):
+        raise ValueError(f"Seed summary directory is not empty: {outdir}; choose another --outdir")
+    outdir.mkdir(parents=True, exist_ok=True)
+    path = outdir / "seed_scores.csv"
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=["seed", "accuracy", "macro_f1", "weighted_f1"], delimiter=";")
+        writer.writeheader()
+        for result in report["seed_results"]:
+            writer.writerow({"seed": result["seed"], **result["scores"]})
+    report["seed_scores_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    (outdir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    for metric, result in report["mean_and_std_across_seeds"].items():
+        print(f"{metric}: {result['mean']:.6f} +/- {result['std_sample']:.6f} (sample SD across {len(args.seeds)} seeds)")
+    print(f"Seed summary: {outdir}")
+
+
 def run(args) -> dict:
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     import torch
@@ -389,22 +474,23 @@ def run(args) -> dict:
     rows, provenance = load_prepared_data(args.csv, args.preparation_report)
     train, test = split_rows(rows, args.fold, args.text_column)
     family = "distilbert_selected" if args.select_epochs else "distilbert"
-    outdir = args.outdir or Path(f"outputs/{family}_fold{args.fold}_{args.text_column}")
+    outdir = args.outdir or args.runs_dir / f"{family}_fold{args.fold}_{args.text_column}"
     if outdir.exists() and (not outdir.is_dir() or any(outdir.iterdir())):
         raise ValueError(f"Output directory is not empty: {outdir}. Choose a new --outdir to preserve the earlier run.")
     weights = class_weights(train)
     print(f"GPU: {torch.cuda.get_device_name(0)} (visible CUDA device 0)", flush=True)
     print(f"Fold {args.fold}: {len(train)} training / {len(test)} held-out items", flush=True)
+    print(f"Training seed: {args.seed}; inner split seed remains {SELECTION_PROTOCOL['inner_seed']}", flush=True)
     print(f"Downloading/loading {MODEL_ID} at {MODEL_REVISION}", flush=True)
     started = time.perf_counter()
-    set_seed(42)
+    set_seed(args.seed)
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION, trust_remote_code=False)
-    selection = select_epoch_count(train, tokenizer, args.text_column, outdir) if args.select_epochs else None
+    selection = select_epoch_count(train, tokenizer, args.text_column, outdir, seed=args.seed) if args.select_epochs else None
     epochs = selection["selected_epochs"] if selection else 3
-    set_seed(42)
+    set_seed(args.seed)
     train_dataset = EncodedPosts(tokenizer, train, args.text_column)
     model = new_model()
-    training_args = training_arguments(outdir, epochs)
+    training_args = training_arguments(outdir, epochs, seed=args.seed)
     trainer = Trainer(
         model=model, args=training_args, train_dataset=train_dataset,
         processing_class=tokenizer, data_collator=DataCollatorWithPadding(tokenizer),
@@ -431,6 +517,7 @@ def run(args) -> dict:
     report = {
         **provenance, "status": "completed", "model_id": MODEL_ID,
         "model_revision": MODEL_REVISION, "fold": args.fold, "text_column": args.text_column,
+        "training_seed": args.seed,
         "train_rows": len(train), "test_rows": len(test), "label_order": LABEL_ORDER,
         "protocol": "training_only_epoch_selection" if selection else "fixed_3_epochs",
         "selected_epochs": epochs, "epoch_selection": selection, "refit_training_seconds": refit_seconds,
@@ -490,9 +577,19 @@ def main() -> int:
     parser.add_argument("--summarize", action="store_true", help="Combine five completed runs; no GPU or training")
     parser.add_argument("--runs-dir", type=Path, default=Path("outputs"))
     parser.add_argument("--select-epochs", action="store_true", help="Select epochs on inner training-only validation, then refit")
+    parser.add_argument("--seed", type=int, default=42, help="Training seed only; saved folds and inner split stay fixed")
+    parser.add_argument("--summarize-seeds", action="store_true", help="Combine five-fold runs across training seeds; no GPU")
+    parser.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44, 45, 46],
+                        help="Predefined repetitions for --summarize-seeds")
     args = parser.parse_args()
+    if args.seed < 0 or args.seed > 2**32 - 1:
+        parser.error("--seed must be between 0 and 2**32 - 1")
+    if args.summarize and args.summarize_seeds:
+        parser.error("Choose --summarize or --summarize-seeds, not both")
     try:
-        if args.summarize:
+        if args.summarize_seeds:
+            summarize_seeds(args)
+        elif args.summarize:
             summarize(args)
         else:
             run(args)
@@ -504,3 +601,5 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+

@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 import importlib.util
+import types
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,6 +18,7 @@ from bluesky_discourse.train_transformer import MODEL_ID, MODEL_REVISION, summar
 from bluesky_discourse.build_gold_v3 import build_rows, read_table
 from bluesky_discourse.prepare_data import prepare_v3
 from bluesky_discourse.train_transformer import EpochChoice, SELECTION_PROTOCOL, validation_split, check_selection_report, select_epoch_count
+from bluesky_discourse.train_transformer import check_training_seed, summarize_seed_runs, training_arguments
 
 
 class ValidationTests(unittest.TestCase):
@@ -612,17 +614,104 @@ class EpochSelectionTests(unittest.TestCase):
                                      n_layers=1, n_heads=2, dim=16, hidden_dim=32, num_labels=7)
             config._attn_implementation = "eager"
             return DistilBertForSequenceClassification(config)
-        def cpu_arguments(path, epochs, *, validation=False):
-            return real_training_arguments(path, epochs, validation=validation, use_cpu=True)
+        def cpu_arguments(path, epochs, *, validation=False, seed=42):
+            return real_training_arguments(path, epochs, validation=validation, use_cpu=True, seed=seed)
         with tempfile.TemporaryDirectory() as tmp, patch.dict(SELECTION_PROTOCOL, {"max_epochs": 3}), \
                 patch('bluesky_discourse.train_transformer.new_model', side_effect=tiny_model), \
                 patch('bluesky_discourse.train_transformer.training_arguments', side_effect=cpu_arguments), \
                 patch('torch.cuda.synchronize'), patch('torch.cuda.empty_cache'):
-            result = select_epoch_count(self.fixture(), tokenizer, "text_only", Path(tmp))
+            result = select_epoch_count(self.fixture(), tokenizer, "text_only", Path(tmp), seed=43)
             self.assertIn(result["selected_epochs"], (1, 2, 3))
+            self.assertEqual(result["training_arguments"]["seed"], 43)
+            self.assertEqual(result["training_arguments"]["data_seed"], 43)
+            self.assertEqual(result["split"], validation_split(self.fixture())[2])
             self.assertTrue(result["validation_history"])
             self.assertEqual(list(Path(tmp).rglob('*')), [])
 
 
+class TrainingSeedTests(unittest.TestCase):
+    def fixture(self, folder, seeds=(42, 43)):
+        for seed in seeds:
+            base = folder / f"seed{seed}"
+            base.mkdir()
+            args = TransformerSummaryTests().fixture(base)
+            for fold in range(5):
+                path = base / f"distilbert_fold{fold}_text_only" / "report.json"
+                report = json.loads(path.read_text(encoding="utf-8"))
+                report["training_seed"] = seed
+                report["training_arguments"].update(seed=seed, data_seed=seed)
+                path.write_text(json.dumps(report), encoding="utf-8")
+        # All synthetic CSV/preparation hashes are identical across seed folders.
+        return folder / f"seed{seeds[0]}" / "training.csv", folder / f"seed{seeds[0]}" / "preparation.json"
+
+    def test_training_arguments_use_requested_seed(self):
+        fake = types.ModuleType("transformers")
+        fake.TrainingArguments = lambda **kwargs: kwargs
+        with patch.dict("sys.modules", {"transformers": fake}):
+            args = training_arguments(Path("unused"), 3, seed=46)
+        self.assertEqual(args["seed"], 46)
+        self.assertEqual(args["data_seed"], 46)
+        self.assertEqual(SELECTION_PROTOCOL["inner_seed"], 42)
+
+    def test_seed_validation_rejects_mixed_fit_and_refit(self):
+        report = {"training_seed": 43, "training_arguments": {"seed": 43, "data_seed": 43},
+                  "epoch_selection": {"training_arguments": {"seed": 42, "data_seed": 42}}}
+        with self.assertRaisesRegex(ValueError, "same training seed"):
+            check_training_seed(report, 43)
+
+    def test_summary_rejects_another_training_seed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path, preparation = self.fixture(Path(tmp))
+            with self.assertRaisesRegex(ValueError, "Training seed differs"):
+                summarize_runs(csv_path, preparation, Path(tmp) / "seed43", "text_only", training_seed=42)
+
+    def test_seed_summary_uses_pooled_scores_and_sample_sd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            csv_path, preparation = self.fixture(base)
+            # Make the second repetition always predict a single category.
+            for fold in range(5):
+                folder = base / "seed43" / f"distilbert_fold{fold}_text_only"
+                path = folder / "predictions.csv"
+                with path.open(encoding="utf-8", newline="") as stream:
+                    rows = list(csv.DictReader(stream, delimiter=";"))
+                for row in rows:
+                    row["predicted_label"] = sorted(LABELS)[0]
+                with path.open("w", encoding="utf-8", newline="") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=list(rows[0]), delimiter=";")
+                    writer.writeheader()
+                    writer.writerows(rows)
+                report_path = folder / "report.json"
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+                report["predictions_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+                report_path.write_text(json.dumps(report), encoding="utf-8")
+            report = summarize_seed_runs(csv_path, preparation, base, "text_only", [42, 43])
+            first, second = [r["scores"]["macro_f1"] for r in report["seed_results"]]
+            result = report["mean_and_std_across_seeds"]["macro_f1"]
+            self.assertAlmostEqual(result["mean"], (first + second) / 2)
+            self.assertAlmostEqual(result["std_sample"], abs(first - second) / 2**0.5)
+            self.assertEqual(report["training_seeds"], [42, 43])
+            self.assertGreater(result["std_sample"], 0)
+
+    def test_seed_summary_rejects_mixed_protocol_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            csv_path, preparation = self.fixture(base)
+            for fold in range(5):
+                path = base / "seed43" / f"distilbert_fold{fold}_text_only" / "report.json"
+                report = json.loads(path.read_text(encoding="utf-8"))
+                report["training_arguments"]["learning_rate"] = 1e-4
+                path.write_text(json.dumps(report), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "differ across training seeds"):
+                summarize_seed_runs(csv_path, preparation, base, "text_only", [42, 43])
+
+    def test_seed_summary_requires_distinct_repetitions(self):
+        for seeds in ([42], [42, 42], [-1, 42]):
+            with self.assertRaises(ValueError):
+                summarize_seed_runs(Path("unused"), Path("unused"), Path("unused"), "text_only", seeds)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
