@@ -1254,7 +1254,11 @@ in `outputs/v3/llm_classification/evaluation/`. No original prediction files
 are modified. See the documentation above for rebuilding aligned copies
 from the original runs and verifying their provenance.
 
-## Repeated DistilBERT Training On v2
+## Archived Refit Protocol: Repeated DistilBERT Training On v2
+
+**Superseded for the main repeated-run experiment by the best-checkpoint
+protocol below.** Preserve the completed refit verification run; do not mix
+its results with best-checkpoint runs or launch this old batch by mistake.
 
 The primary benchmark retains v2 labels, including 29 Contextualization
 items. To assess fine-tuning variability, predefine training seeds
@@ -1351,7 +1355,7 @@ report hash differs from the current file. Do not edit old run hashes or
 relax validation to combine them. The new repetitions use the current frozen
 input/report pair, separately from all historical runs.
 
-Local verification: 61 tests ran, 60 passed and the optional real Trainer
+Historical verification of the refit extension: 61 tests ran, 60 passed and the optional real Trainer
 callback test was skipped because local `accelerate` was absent. The offline
 tiny DistilBERT forward/backward test passed. All five actual v2 inner splits
 were validated (319/80, 319/80, 319/80, 318/81, 320/80 fit/validation items);
@@ -1370,6 +1374,122 @@ scores and SDs. These repetitions measure training randomness on fixed data
 and splits, not uncertainty across new datasets/populations. Do not select
 the best seed for the headline result. The original fixed-three-epoch v2
 results remain a separate single-seed baseline unless explicitly repeated.
+
+## Primary Repeated Protocol: Best Validation Checkpoint
+
+Use `--best-checkpoint`, not `--select-epochs`. The latter remains available
+only for reproducing the earlier epoch-count-selection-plus-refit protocol.
+The two modes have different output-family names and cannot be combined.
+Old outputs are never overwritten or treated as equivalent new runs.
+
+For every training seed and outer fold, keep the same inner group split
+(seed 42). Train only on the inner fitting subset, with class weights derived
+only from that subset. Evaluate inner validation macro F1 after each epoch,
+up to 10 epochs, stopping after two consecutive non-improvements. Keep the
+earliest best epoch on ties. The callback retains one CPU snapshot of model
+parameters/buffers on strict improvement. After stopping, restore exactly
+that snapshot and predict the outer test items once. There is NO restart or
+full-outer-training refit. The selected epoch may precede the last epoch
+actually trained. Optimizer state is not restored because no further training
+is performed. No model checkpoints are persisted: saved outputs are predictions
+and reports; the best state is kept in memory only for evaluation.
+
+The actual v2 fitting/validation counts for outer folds 0--4 are 319/80,
+319/80, 319/80, 318/81, and 320/80. Outer test counts remain 100, 100, 100,
+100, and 99. Reports distinguish actual `train_rows` from `outer_train_rows`
+and `validation_rows`. Every fold still predicts all its outer test items;
+every seed therefore has exactly 499 held-out predictions. Training seeds
+are predefined as 42, 43, 44, 45, 46, with the same seeds for both input
+conditions. The held-out labels must not select checkpoint, patience, or seed.
+
+### GESIS: Verify One Fold First
+
+Synchronize the changed code through Git and activate `bluesky-discourse`.
+Use only your currently allocated/permitted GPU, selected through
+`CUDA_VISIBLE_DEVICES`. Keep the code and environment fixed during the batch.
+Freeze a copy of the exact v2 input/report pair inside the new run folder:
+
+```bash
+conda activate bluesky-discourse
+cd ~/bluesky-discourse-classification
+python -m unittest discover -s tests -v
+mkdir -p outputs/v2_checkpoint_distilbert
+cp -n outputs/training_data.csv outputs/v2_checkpoint_distilbert/training_data.csv
+cp -n outputs/preparation_report.json outputs/v2_checkpoint_distilbert/preparation_report.json
+
+python -m bluesky_discourse.train_transformer \
+  --csv outputs/v2_checkpoint_distilbert/training_data.csv \
+  --preparation-report outputs/v2_checkpoint_distilbert/preparation_report.json \
+  --best-checkpoint --seed 42 --fold 0 --text-column text_only \
+  --runs-dir outputs/v2_checkpoint_distilbert/seed42
+```
+
+The new folder is
+`outputs/v2_checkpoint_distilbert/seed42/distilbert_best_checkpoint_fold0_text_only/`.
+Expect a message that the best checkpoint was restored and tested without
+refitting. Do not reuse the completed refit fold as part of this experiment.
+
+### Full Batch After Verification
+
+Run inside tmux after the one-fold output is checked. Existing completed
+folds are skipped and validated during aggregation. Nonempty incomplete
+folders are not deleted or overwritten and require inspection before retrying.
+The following batch runs selection-only training, NOT full-training refits:
+
+```bash
+set -euo pipefail
+base="outputs/v2_checkpoint_distilbert"
+for seed in 42 43 44 45 46; do
+  for text in text_only text_with_context; do
+    runs="$base/seed${seed}"
+    for fold in 0 1 2 3 4; do
+      folder="$runs/distilbert_best_checkpoint_fold${fold}_${text}"
+      if [[ ! -f "$folder/report.json" ]]; then
+        python -m bluesky_discourse.train_transformer \
+          --csv "$base/training_data.csv" \
+          --preparation-report "$base/preparation_report.json" \
+          --best-checkpoint --seed "$seed" --fold "$fold" \
+          --text-column "$text" --runs-dir "$runs"
+      fi
+    done
+    if [[ ! -f "$runs/distilbert_best_checkpoint_${text}_summary/report.json" ]]; then
+      python -m bluesky_discourse.train_transformer \
+        --summarize --best-checkpoint --seed "$seed" \
+        --csv "$base/training_data.csv" \
+        --preparation-report "$base/preparation_report.json" \
+        --runs-dir "$runs" --text-column "$text"
+    fi
+  done
+done
+
+for text in text_only text_with_context; do
+  python -m bluesky_discourse.train_transformer \
+    --summarize-seeds --best-checkpoint --seeds 42 43 44 45 46 \
+    --csv "$base/training_data.csv" \
+    --preparation-report "$base/preparation_report.json" \
+    --runs-dir "$base" --text-column "$text"
+done
+```
+
+The two `distilbert_best_checkpoint_*_seed_summary` directories contain
+`seed_scores.csv` and `report.json`. Means and sample SDs are calculated over
+one pooled 499-item score per seed, not over folds or repeated copies of items.
+The evaluator verifies checkpoint restoration, fit-only weights/counts, no
+refit, data/fold hashes, and the same settings/source versions across seeds.
+It rejects mixing the checkpoint protocol with refit or fixed-three-epoch
+results. Keep all existing v2/v3 and LLM results unchanged. Report the fit-set
+size trade-off and the fact that seed SD is conditional on these fixed data
+and splits. No population-level significance claim follows from seed SD alone.
+
+Local verification of the checkpoint mode: all 67 tests passed, including
+the actual Trainer on a tiny offline CPU model. Tests checked that restored
+weights come from the best epoch rather than the last epoch, reproduced the
+best validation score after restoration, kept earliest ties, and rejected
+missing restoration, refitting, incorrect fitting counts, or protocol mixing.
+Only a temporary test dependency directory was used for local Accelerate;
+no pretrained checkpoint was downloaded and no full GPU experiment was run.
+
+
 
 
 

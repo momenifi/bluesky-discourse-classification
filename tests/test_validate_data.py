@@ -18,7 +18,7 @@ from bluesky_discourse.train_transformer import MODEL_ID, MODEL_REVISION, summar
 from bluesky_discourse.build_gold_v3 import build_rows, read_table
 from bluesky_discourse.prepare_data import prepare_v3
 from bluesky_discourse.train_transformer import EpochChoice, SELECTION_PROTOCOL, validation_split, check_selection_report, select_epoch_count
-from bluesky_discourse.train_transformer import check_training_seed, summarize_seed_runs, training_arguments
+from bluesky_discourse.train_transformer import check_training_seed, summarize_seed_runs, training_arguments, run_mode
 
 
 class ValidationTests(unittest.TestCase):
@@ -627,6 +627,121 @@ class EpochSelectionTests(unittest.TestCase):
             self.assertEqual(result["split"], validation_split(self.fixture())[2])
             self.assertTrue(result["validation_history"])
             self.assertEqual(list(Path(tmp).rglob('*')), [])
+            selection, trainer = select_epoch_count(self.fixture(), tokenizer, "text_only", Path(tmp),
+                                                    seed=43, keep_best_checkpoint=True)
+            self.assertFalse(selection["protocol"]["refit_full_outer_training"])
+            self.assertTrue(selection["checkpoint_restored"])
+            predicted = trainer.predict(trainer.eval_dataset)
+            from bluesky_discourse.baseline import scores
+            from bluesky_discourse.train_transformer import LABEL_ORDER
+            actual = [LABEL_ORDER[int(i)] for i in predicted.label_ids]
+            labels = [LABEL_ORDER[int(i)] for i in predicted.predictions.argmax(axis=-1)]
+            self.assertAlmostEqual(scores(actual, labels)["macro_f1"], selection["best_validation_macro_f1"])
+            self.assertEqual(list(Path(tmp).rglob('*')), [])
+
+
+class BestCheckpointTests(unittest.TestCase):
+    def report(self):
+        rows = EpochSelectionTests().fixture()
+        fit, _, split = validation_split(rows)
+        report = EpochSelectionTests().selection_report()
+        report.update(train_rows=len(fit), outer_train_rows=len(rows), validation_rows=split["validation_rows"],
+                      class_weights=dict(zip(sorted(LABELS), class_weights(fit))),
+                      training_label_counts=split["fit_label_counts"], refit_training_seconds=0)
+        report["training_arguments"]["num_train_epochs"] = SELECTION_PROTOCOL["max_epochs"]
+        report["training_metrics"]["epoch"] = 4
+        report["epoch_selection"]["protocol"]["refit_full_outer_training"] = False
+        report["epoch_selection"].update(checkpoint_epoch=2, checkpoint_restored=True,
+                                         checkpoint_storage="in_memory_cpu_state_dict")
+        return rows, report
+
+    def test_best_checkpoint_report_is_not_a_refit_report(self):
+        rows, report = self.report()
+        check_selection_report(report, rows, best_checkpoint=True)
+        with self.assertRaisesRegex(ValueError, "protocol"):
+            check_selection_report(report, rows)
+
+    def test_missing_restore_wrong_epoch_and_refitting_rejected(self):
+        for field, value in (("checkpoint_restored", False), ("checkpoint_epoch", 4)):
+            rows, report = self.report()
+            report["epoch_selection"][field] = value
+            with self.assertRaisesRegex(ValueError, "not restored"):
+                check_selection_report(report, rows, best_checkpoint=True)
+        rows, report = self.report()
+        report["refit_training_seconds"] = 1
+        with self.assertRaisesRegex(ValueError, "not restored"):
+            check_selection_report(report, rows, best_checkpoint=True)
+
+    def test_using_outer_training_counts_or_weights_rejected(self):
+        rows, report = self.report()
+        report["train_rows"] = len(rows)
+        with self.assertRaisesRegex(ValueError, "only inner-fitting"):
+            check_selection_report(report, rows, best_checkpoint=True)
+
+    def test_modes_have_separate_names_and_cannot_be_combined(self):
+        self.assertEqual(run_mode(best_checkpoint=True),
+                         ("distilbert_best_checkpoint", "best_validation_checkpoint"))
+        self.assertEqual(run_mode(selected_epochs=True)[0], "distilbert_selected")
+        with self.assertRaises(ValueError):
+            run_mode(selected_epochs=True, best_checkpoint=True)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Optional PyTorch is not installed")
+    def test_cpu_snapshot_restores_best_weights_not_last_epoch(self):
+        import torch
+        model = torch.nn.Linear(1, 1)
+        fake = types.ModuleType("transformers")
+        fake.TrainerCallback = object
+        fake.set_seed = lambda seed: None
+        fake.DataCollatorWithPadding = lambda tokenizer: None
+
+        class FakeTrainer:
+            def __init__(self, **kwargs):
+                self.__dict__.update(kwargs)
+
+            def train(self):
+                for epoch, score in enumerate((0.2, 0.6, 0.4, 0.3), 1):
+                    with torch.no_grad():
+                        self.model.weight.fill_(epoch)
+                    control = types.SimpleNamespace(should_training_stop=False)
+                    self.callbacks[0].on_evaluate(None, types.SimpleNamespace(epoch=epoch), control,
+                                                   metrics={"eval_macro_f1": score})
+                    if control.should_training_stop:
+                        break
+                return types.SimpleNamespace(metrics={"epoch": epoch})
+
+        fake.Trainer = FakeTrainer
+        arguments = types.SimpleNamespace(to_dict=lambda: {"seed": 44, "data_seed": 44, "num_train_epochs": 10})
+        tokenizer = lambda texts, **kwargs: {"input_ids": [[1] for text in texts]}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("sys.modules", {"transformers": fake}), \
+                patch('bluesky_discourse.train_transformer.new_model', return_value=model) as factory, \
+                patch('bluesky_discourse.train_transformer.training_arguments', return_value=arguments), \
+                patch('torch.cuda.synchronize'):
+            selection, trainer = select_epoch_count(EpochSelectionTests().fixture(), tokenizer,
+                                                    "text_only", Path(tmp), seed=44, keep_best_checkpoint=True)
+            self.assertEqual(factory.call_count, 1)
+            self.assertEqual(selection["selected_epochs"], 2)
+            self.assertEqual(selection["training_metrics"]["epoch"], 4)
+            self.assertEqual(trainer.model.weight.item(), 2.0)
+            self.assertEqual(list(Path(tmp).rglob('*')), [])
+
+    def test_summary_reads_best_checkpoint_family(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = TransformerSummaryTests().fixture(Path(tmp))
+            for fold in range(5):
+                original = Path(tmp) / f"distilbert_fold{fold}_text_only"
+                folder = Path(tmp) / f"distilbert_best_checkpoint_fold{fold}_text_only"
+                original.rename(folder)
+                path = folder / "report.json"
+                report = json.loads(path.read_text(encoding="utf-8"))
+                report.update(protocol="best_validation_checkpoint", train_rows=21,
+                              epoch_selection={"protocol": {**SELECTION_PROTOCOL, "refit_full_outer_training": False},
+                                               "split": {"fit_rows": 21}, "training_arguments": {"num_train_epochs": 10}})
+                path.write_text(json.dumps(report), encoding="utf-8")
+            with patch('bluesky_discourse.train_transformer.check_selection_report') as checker:
+                _, report = summarize_runs(*args, best_checkpoint=True)
+                self.assertEqual(checker.call_count, 5)
+                self.assertTrue(all(call.kwargs == {"best_checkpoint": True} for call in checker.call_args_list))
+            self.assertEqual(report["protocol"], "best_validation_checkpoint")
 
 
 class TrainingSeedTests(unittest.TestCase):
@@ -713,5 +828,7 @@ class TrainingSeedTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
 
 
